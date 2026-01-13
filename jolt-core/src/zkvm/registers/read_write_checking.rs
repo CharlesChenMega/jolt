@@ -5,6 +5,10 @@ use crate::subprotocols::read_write_matrix::{
     AddressMajorMatrixEntry, ReadWriteMatrixAddressMajor, ReadWriteMatrixCycleMajor,
     RegistersAddressMajorEntry, RegistersCycleMajorEntry,
 };
+use crate::subprotocols::sumcheck_claim::{
+    BatchingPolynomial, CachedPointRef, ChallengePart, Claim, ClaimExpr, InputOutputClaims,
+    OpeningRef, SumcheckFrontend,
+};
 use crate::zkvm::bytecode::BytecodePreprocessing;
 use crate::zkvm::config::ReadWriteConfig;
 use crate::zkvm::witness::VirtualPolynomial;
@@ -801,6 +805,44 @@ impl<F: JoltField> RegistersReadWriteCheckingVerifier<F> {
 impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
     for RegistersReadWriteCheckingVerifier<F>
 {
+    fn input_claim(&self, accumulator: &VerifierOpeningAccumulator<F>) -> F {
+        let claims = Self::input_output_claims();
+        let gamma_pows: Vec<F> =
+            std::iter::successors(Some(F::one()), |prev| Some(*prev * self.params.gamma))
+                .take(claims.claims.len())
+                .collect();
+        let result = claims.input_claim(&gamma_pows, accumulator);
+
+        #[cfg(test)]
+        {
+            let reference_result = self.params.input_claim(accumulator);
+            assert_eq!(result, reference_result);
+        }
+
+        let (_, rs1_rv_claim) = accumulator.get_virtual_polynomial_opening(
+            VirtualPolynomial::Rs1Value,
+            SumcheckId::RegistersClaimReduction,
+        );
+        let (_, rs1_rv_claim_instruction_input) = accumulator.get_virtual_polynomial_opening(
+            VirtualPolynomial::Rs1Value,
+            SumcheckId::InstructionInputVirtualization,
+        );
+        // TODO: Make error and move to more appropriate place.
+        assert_eq!(rs1_rv_claim, rs1_rv_claim_instruction_input);
+        let (_, rs2_rv_claim) = accumulator.get_virtual_polynomial_opening(
+            VirtualPolynomial::Rs2Value,
+            SumcheckId::RegistersClaimReduction,
+        );
+        let (_, rs2_rv_claim_instruction_input) = accumulator.get_virtual_polynomial_opening(
+            VirtualPolynomial::Rs2Value,
+            SumcheckId::InstructionInputVirtualization,
+        );
+        // TODO: Make error and move to more appropriate place.
+        assert_eq!(rs2_rv_claim, rs2_rv_claim_instruction_input);
+
+        result
+    }
+
     fn get_params(&self) -> &dyn SumcheckInstanceParams<F> {
         &self.params
     }
@@ -813,34 +855,47 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
         let r = self.params.normalize_opening_point(sumcheck_challenges);
         let (_, r_cycle) = r.split_at(LOG_K);
 
-        let (_, val_claim) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::RegistersVal,
-            SumcheckId::RegistersReadWriteChecking,
-        );
-        let (_, rs1_ra_claim) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::Rs1Ra,
-            SumcheckId::RegistersReadWriteChecking,
-        );
-        let (_, rs2_ra_claim) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::Rs2Ra,
-            SumcheckId::RegistersReadWriteChecking,
-        );
-        let (_, rd_wa_claim) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::RdWa,
-            SumcheckId::RegistersReadWriteChecking,
-        );
-        let (_, inc_claim) = accumulator.get_committed_polynomial_opening(
-            CommittedPolynomial::RdInc,
-            SumcheckId::RegistersReadWriteChecking,
-        );
+        let claims = Self::input_output_claims();
+        let gamma_pows: Vec<F> =
+            std::iter::successors(Some(F::one()), |prev| Some(*prev * self.params.gamma))
+                .take(claims.claims.len())
+                .collect();
+        let result = claims.expected_output_claim(&r_cycle, &gamma_pows, accumulator);
 
-        let rd_write_value_claim = rd_wa_claim * (inc_claim + val_claim);
-        let rs1_value_claim = rs1_ra_claim * val_claim;
-        let rs2_value_claim = rs2_ra_claim * val_claim;
+        #[cfg(test)]
+        {
+            let (_, val_claim) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::RegistersVal,
+                SumcheckId::RegistersReadWriteChecking,
+            );
+            let (_, rs1_ra_claim) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::Rs1Ra,
+                SumcheckId::RegistersReadWriteChecking,
+            );
+            let (_, rs2_ra_claim) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::Rs2Ra,
+                SumcheckId::RegistersReadWriteChecking,
+            );
+            let (_, rd_wa_claim) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::RdWa,
+                SumcheckId::RegistersReadWriteChecking,
+            );
+            let (_, inc_claim) = accumulator.get_committed_polynomial_opening(
+                CommittedPolynomial::RdInc,
+                SumcheckId::RegistersReadWriteChecking,
+            );
 
-        EqPolynomial::mle_endian(&r_cycle, &self.params.r_cycle)
-            * (rd_write_value_claim
-                + self.params.gamma * (rs1_value_claim + self.params.gamma * rs2_value_claim))
+            let rd_write_value_claim = rd_wa_claim * (inc_claim + val_claim);
+            let rs1_value_claim = rs1_ra_claim * val_claim;
+            let rs2_value_claim = rs2_ra_claim * val_claim;
+
+            let reference_result = EqPolynomial::mle_endian(&r_cycle, &self.params.r_cycle)
+                * (rd_write_value_claim
+                    + self.params.gamma * (rs1_value_claim + self.params.gamma * rs2_value_claim));
+            assert_eq!(result, reference_result);
+        }
+
+        result
     }
 
     fn cache_openings(
@@ -882,5 +937,50 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
             SumcheckId::RegistersReadWriteChecking,
             r_cycle.r,
         );
+    }
+}
+
+impl<F: JoltField> SumcheckFrontend<F> for RegistersReadWriteCheckingVerifier<F> {
+    fn input_output_claims() -> InputOutputClaims<F> {
+        let rs1_value: ClaimExpr<F> = VirtualPolynomial::Rs1Value.into();
+        let rs2_value: ClaimExpr<F> = VirtualPolynomial::Rs2Value.into();
+        let rd_write_value: ClaimExpr<F> = VirtualPolynomial::RdWriteValue.into();
+
+        let registers_val: ClaimExpr<F> = VirtualPolynomial::RegistersVal.into();
+        let rs1_ra: ClaimExpr<F> = VirtualPolynomial::Rs1Ra.into();
+        let rs2_ra: ClaimExpr<F> = VirtualPolynomial::Rs2Ra.into();
+        let rd_wa: ClaimExpr<F> = VirtualPolynomial::RdWa.into();
+        let rd_inc: ClaimExpr<F> = CommittedPolynomial::RdInc.into();
+
+        let eq_r_stage1 = BatchingPolynomial::Eq(CachedPointRef {
+            opening: OpeningRef::Virtual(VirtualPolynomial::RdWriteValue),
+            sumcheck: SumcheckId::RegistersClaimReduction,
+            part: ChallengePart::Cycle,
+            reverse: false,
+        });
+
+        InputOutputClaims {
+            claims: vec![
+                Claim {
+                    input_sumcheck_id: SumcheckId::RegistersClaimReduction,
+                    input_claim_expr: rd_write_value,
+                    batching_poly: eq_r_stage1,
+                    expected_output_claim_expr: rd_wa * (registers_val.clone() + rd_inc.clone()),
+                },
+                Claim {
+                    input_sumcheck_id: SumcheckId::RegistersClaimReduction,
+                    input_claim_expr: rs1_value.clone(),
+                    batching_poly: eq_r_stage1,
+                    expected_output_claim_expr: rs1_ra.clone() * registers_val.clone(),
+                },
+                Claim {
+                    input_sumcheck_id: SumcheckId::RegistersClaimReduction,
+                    input_claim_expr: rs2_value.clone(),
+                    batching_poly: eq_r_stage1,
+                    expected_output_claim_expr: rs2_ra.clone() * registers_val.clone(),
+                },
+            ],
+            output_sumcheck_id: SumcheckId::RegistersReadWriteChecking,
+        }
     }
 }

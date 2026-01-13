@@ -22,6 +22,10 @@ use crate::{
         unipoly::UniPoly,
     },
     subprotocols::{
+        sumcheck_claim::{
+            BatchingEvaluationParams, BatchingPolynomial, Claim, ClaimExpr, InputOutputClaims,
+            SumcheckFrontend,
+        },
         sumcheck_prover::SumcheckInstanceProver,
         sumcheck_verifier::{SumcheckInstanceParams, SumcheckInstanceVerifier},
     },
@@ -264,6 +268,18 @@ impl<F: JoltField> RafEvaluationSumcheckVerifier<F> {
 impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
     for RafEvaluationSumcheckVerifier<F>
 {
+    fn input_claim(&self, accumulator: &VerifierOpeningAccumulator<F>) -> F {
+        let result = Self::input_output_claims().input_claim(&[F::one()], accumulator);
+
+        #[cfg(test)]
+        {
+            let reference_result = self.params.input_claim(accumulator);
+            assert_eq!(result, reference_result);
+        }
+
+        result
+    }
+
     fn get_params(&self) -> &dyn SumcheckInstanceParams<F> {
         &self.params
     }
@@ -274,16 +290,33 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
         sumcheck_challenges: &[F::Challenge],
     ) -> F {
         let r = self.params.normalize_opening_point(sumcheck_challenges);
-        // Compute unmap evaluation at r
-        let unmap_eval =
-            UnmapRamAddressPolynomial::<F>::new(self.params.log_K, self.params.start_address)
-                .evaluate(&r.r);
+        let eval_params =
+            BatchingEvaluationParams::new(self.params.log_K, self.params.start_address);
+        let result = Self::input_output_claims().expected_output_claim_with_batching_parameters(
+            &eval_params,
+            &r,
+            &[F::one()],
+            accumulator,
+        );
 
-        let (_, ra_input_claim) = accumulator
-            .get_virtual_polynomial_opening(VirtualPolynomial::RamRa, SumcheckId::RamRafEvaluation);
+        #[cfg(test)]
+        {
+            // Compute unmap evaluation at r
+            let unmap_eval =
+                UnmapRamAddressPolynomial::<F>::new(self.params.log_K, self.params.start_address)
+                    .evaluate(&r.r);
 
-        // Return unmap(r) * ra(r)
-        unmap_eval * ra_input_claim
+            let (_, ra_input_claim) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::RamRa,
+                SumcheckId::RamRafEvaluation,
+            );
+
+            // Return unmap(r) * ra(r)
+            let reference_result = unmap_eval * ra_input_claim;
+            assert_eq!(result, reference_result);
+        }
+
+        result
     }
 
     fn cache_openings(
@@ -301,5 +334,22 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
             SumcheckId::RamRafEvaluation,
             ra_opening_point,
         );
+    }
+}
+
+impl<F: JoltField> SumcheckFrontend<F> for RafEvaluationSumcheckVerifier<F> {
+    fn input_output_claims() -> InputOutputClaims<F> {
+        let ram_address = ClaimExpr::virtual_var(VirtualPolynomial::RamAddress);
+        let ram_ra = ClaimExpr::virtual_var(VirtualPolynomial::RamRa);
+
+        InputOutputClaims {
+            claims: vec![Claim {
+                input_sumcheck_id: SumcheckId::SpartanOuter,
+                input_claim_expr: ram_address,
+                batching_poly: BatchingPolynomial::UnmapRamAddress,
+                expected_output_claim_expr: ram_ra,
+            }],
+            output_sumcheck_id: SumcheckId::RamRafEvaluation,
+        }
     }
 }

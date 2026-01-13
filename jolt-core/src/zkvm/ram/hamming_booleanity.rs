@@ -1,5 +1,4 @@
 use crate::field::JoltField;
-use crate::poly::eq_poly::EqPolynomial;
 use crate::poly::multilinear_polynomial::{BindingOrder, MultilinearPolynomial, PolynomialBinding};
 use crate::poly::opening_proof::{
     OpeningAccumulator, OpeningPoint, ProverOpeningAccumulator, SumcheckId,
@@ -7,6 +6,10 @@ use crate::poly::opening_proof::{
 };
 use crate::poly::split_eq_poly::GruenSplitEqPolynomial;
 use crate::poly::unipoly::UniPoly;
+use crate::subprotocols::sumcheck_claim::{
+    BatchingPolynomial, CachedPointRef, ChallengePart, Claim, ClaimExpr, InputOutputClaims,
+    OpeningRef, SumcheckFrontend,
+};
 use crate::subprotocols::sumcheck_prover::SumcheckInstanceProver;
 use crate::subprotocols::sumcheck_verifier::{SumcheckInstanceParams, SumcheckInstanceVerifier};
 use crate::transcripts::Transcript;
@@ -158,6 +161,18 @@ impl<F: JoltField> HammingBooleanitySumcheckVerifier<F> {
 impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
     for HammingBooleanitySumcheckVerifier<F>
 {
+    fn input_claim(&self, accumulator: &VerifierOpeningAccumulator<F>) -> F {
+        let result = Self::input_output_claims().input_claim(&[F::one()], accumulator);
+
+        #[cfg(test)]
+        {
+            let reference_result = self.params.input_claim(accumulator);
+            assert_eq!(result, reference_result);
+        }
+
+        result
+    }
+
     fn get_params(&self) -> &dyn SumcheckInstanceParams<F> {
         &self.params
     }
@@ -167,29 +182,41 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
         accumulator: &VerifierOpeningAccumulator<F>,
         sumcheck_challenges: &[F::Challenge],
     ) -> F {
-        let H_claim = accumulator
-            .get_virtual_polynomial_opening(
-                VirtualPolynomial::RamHammingWeight,
-                SumcheckId::RamHammingBooleanity,
-            )
-            .1;
+        let r = OpeningPoint::new(sumcheck_challenges.to_vec());
+        let result =
+            Self::input_output_claims().expected_output_claim(&r, &[F::one()], accumulator);
 
-        let (r_cycle, _) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::LookupOutput,
-            SumcheckId::SpartanOuter,
-        );
+        #[cfg(test)]
+        {
+            use crate::poly::eq_poly::EqPolynomial;
 
-        let eq = EqPolynomial::<F>::mle(
-            sumcheck_challenges,
-            &r_cycle
-                .r
-                .iter()
-                .cloned()
-                .rev()
-                .collect::<Vec<F::Challenge>>(),
-        );
+            let H_claim = accumulator
+                .get_virtual_polynomial_opening(
+                    VirtualPolynomial::RamHammingWeight,
+                    SumcheckId::RamHammingBooleanity,
+                )
+                .1;
 
-        (H_claim.square() - H_claim) * eq
+            let (r_cycle, _) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::LookupOutput,
+                SumcheckId::SpartanOuter,
+            );
+
+            let eq = EqPolynomial::<F>::mle(
+                sumcheck_challenges,
+                &r_cycle
+                    .r
+                    .iter()
+                    .cloned()
+                    .rev()
+                    .collect::<Vec<F::Challenge>>(),
+            );
+
+            let reference_result = (H_claim.square() - H_claim) * eq;
+            assert_eq!(result, reference_result);
+        }
+
+        result
     }
 
     fn cache_openings(
@@ -204,5 +231,31 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
             SumcheckId::RamHammingBooleanity,
             self.params.normalize_opening_point(sumcheck_challenges),
         );
+    }
+}
+
+impl<F: JoltField> SumcheckFrontend<F> for HammingBooleanitySumcheckVerifier<F> {
+    fn input_output_claims() -> InputOutputClaims<F> {
+        let ram_hamming_weight: ClaimExpr<F> = VirtualPolynomial::RamHammingWeight.into();
+        let ram_hamming_weight_squared = ram_hamming_weight.clone() * ram_hamming_weight.clone();
+
+        let eq_r_stage1 = BatchingPolynomial::Eq(CachedPointRef {
+            opening: OpeningRef::Virtual(VirtualPolynomial::LookupOutput),
+            sumcheck: SumcheckId::SpartanOuter,
+            part: ChallengePart::Cycle,
+            reverse: true,
+        });
+
+        InputOutputClaims {
+            claims: vec![Claim {
+                // NOTE: In this case, the input claim is 0, so this is just the sumcheck to
+                // take r_cycle from.
+                input_sumcheck_id: SumcheckId::SpartanOuter,
+                input_claim_expr: F::zero().into(),
+                batching_poly: eq_r_stage1,
+                expected_output_claim_expr: ram_hamming_weight_squared - ram_hamming_weight,
+            }],
+            output_sumcheck_id: SumcheckId::RamHammingBooleanity,
+        }
     }
 }

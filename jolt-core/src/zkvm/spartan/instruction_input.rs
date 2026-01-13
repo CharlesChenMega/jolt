@@ -7,7 +7,6 @@ use tracer::instruction::Cycle;
 use crate::{
     field::JoltField,
     poly::{
-        eq_poly::EqPolynomial,
         multilinear_polynomial::{BindingOrder, MultilinearPolynomial, PolynomialBinding},
         opening_proof::{
             OpeningAccumulator, OpeningPoint, ProverOpeningAccumulator, SumcheckId,
@@ -17,6 +16,10 @@ use crate::{
         unipoly::UniPoly,
     },
     subprotocols::{
+        sumcheck_claim::{
+            BatchingPolynomial, CachedPointRef, ChallengePart, Claim, ClaimExpr, InputOutputClaims,
+            OpeningRef, SumcheckFrontend,
+        },
         sumcheck_prover::SumcheckInstanceProver,
         sumcheck_verifier::{SumcheckInstanceParams, SumcheckInstanceVerifier},
     },
@@ -490,6 +493,23 @@ impl<F: JoltField> InstructionInputSumcheckVerifier<F> {
 impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
     for InstructionInputSumcheckVerifier<F>
 {
+    fn input_claim(&self, accumulator: &VerifierOpeningAccumulator<F>) -> F {
+        let claims = Self::input_output_claims();
+        let gamma_pows: Vec<F> =
+            std::iter::successors(Some(F::one()), |prev| Some(*prev * self.params.gamma))
+                .take(claims.claims.len())
+                .collect();
+        let result = claims.input_claim(&gamma_pows, accumulator);
+
+        #[cfg(test)]
+        {
+            let reference_result = self.params.input_claim(accumulator);
+            assert_eq!(result, reference_result);
+        }
+
+        result
+    }
+
     fn get_params(&self) -> &dyn SumcheckInstanceParams<F> {
         &self.params
     }
@@ -500,49 +520,69 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
         sumcheck_challenges: &[F::Challenge],
     ) -> F {
         let r = self.params.normalize_opening_point(sumcheck_challenges);
-        let eq_eval_at_r_cycle_stage_1 = EqPolynomial::mle_endian(&r, &self.params.r_cycle_stage_1);
-        let eq_eval_at_r_cycle_stage_2 = EqPolynomial::mle_endian(&r, &self.params.r_cycle_stage_2);
 
-        let (_, rs1_value_eval) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::Rs1Value,
-            SumcheckId::InstructionInputVirtualization,
-        );
-        let (_, left_is_rs1_eval) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::InstructionFlags(InstructionFlags::LeftOperandIsRs1Value),
-            SumcheckId::InstructionInputVirtualization,
-        );
-        let (_, unexpanded_pc_eval) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::UnexpandedPC,
-            SumcheckId::InstructionInputVirtualization,
-        );
-        let (_, left_is_pc_eval) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::InstructionFlags(InstructionFlags::LeftOperandIsPC),
-            SumcheckId::InstructionInputVirtualization,
-        );
-        let (_, rs2_value_eval) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::Rs2Value,
-            SumcheckId::InstructionInputVirtualization,
-        );
-        let (_, right_is_rs2_eval) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::InstructionFlags(InstructionFlags::RightOperandIsRs2Value),
-            SumcheckId::InstructionInputVirtualization,
-        );
-        let (_, imm_eval) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::Imm,
-            SumcheckId::InstructionInputVirtualization,
-        );
-        let (_, right_is_imm_eval) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::InstructionFlags(InstructionFlags::RightOperandIsImm),
-            SumcheckId::InstructionInputVirtualization,
-        );
+        let claims = Self::input_output_claims();
+        let gamma_pows: Vec<F> =
+            std::iter::successors(Some(F::one()), |prev| Some(*prev * self.params.gamma))
+                .take(claims.claims.len())
+                .collect();
+        let result = claims.expected_output_claim(&r, &gamma_pows, accumulator);
 
-        let left_instruction_input =
-            left_is_rs1_eval * rs1_value_eval + left_is_pc_eval * unexpanded_pc_eval;
-        let right_instruction_input =
-            right_is_rs2_eval * rs2_value_eval + right_is_imm_eval * imm_eval;
+        #[cfg(test)]
+        {
+            use crate::poly::eq_poly::EqPolynomial;
 
-        (eq_eval_at_r_cycle_stage_1 + self.params.gamma.square() * eq_eval_at_r_cycle_stage_2)
-            * (right_instruction_input + self.params.gamma * left_instruction_input)
+            let eq_eval_at_r_cycle_stage_1 =
+                EqPolynomial::mle_endian(&r, &self.params.r_cycle_stage_1);
+            let eq_eval_at_r_cycle_stage_2 =
+                EqPolynomial::mle_endian(&r, &self.params.r_cycle_stage_2);
+
+            let (_, rs1_value_eval) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::Rs1Value,
+                SumcheckId::InstructionInputVirtualization,
+            );
+            let (_, left_is_rs1_eval) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::InstructionFlags(InstructionFlags::LeftOperandIsRs1Value),
+                SumcheckId::InstructionInputVirtualization,
+            );
+            let (_, unexpanded_pc_eval) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::UnexpandedPC,
+                SumcheckId::InstructionInputVirtualization,
+            );
+            let (_, left_is_pc_eval) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::InstructionFlags(InstructionFlags::LeftOperandIsPC),
+                SumcheckId::InstructionInputVirtualization,
+            );
+            let (_, rs2_value_eval) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::Rs2Value,
+                SumcheckId::InstructionInputVirtualization,
+            );
+            let (_, right_is_rs2_eval) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::InstructionFlags(InstructionFlags::RightOperandIsRs2Value),
+                SumcheckId::InstructionInputVirtualization,
+            );
+            let (_, imm_eval) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::Imm,
+                SumcheckId::InstructionInputVirtualization,
+            );
+            let (_, right_is_imm_eval) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::InstructionFlags(InstructionFlags::RightOperandIsImm),
+                SumcheckId::InstructionInputVirtualization,
+            );
+
+            let left_instruction_input =
+                left_is_rs1_eval * rs1_value_eval + left_is_pc_eval * unexpanded_pc_eval;
+            let right_instruction_input =
+                right_is_rs2_eval * rs2_value_eval + right_is_imm_eval * imm_eval;
+
+            let reference_result = (eq_eval_at_r_cycle_stage_1
+                + self.params.gamma.square() * eq_eval_at_r_cycle_stage_2)
+                * (right_instruction_input + self.params.gamma * left_instruction_input);
+
+            assert_eq!(result, reference_result);
+        }
+
+        result
     }
 
     fn cache_openings(
@@ -600,5 +640,71 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
             SumcheckId::InstructionInputVirtualization,
             r,
         );
+    }
+}
+
+impl<F: JoltField> SumcheckFrontend<F> for InstructionInputSumcheckVerifier<F> {
+    fn input_output_claims() -> InputOutputClaims<F> {
+        let right_instruction_input: ClaimExpr<F> = VirtualPolynomial::RightInstructionInput.into();
+        let left_instruction_input: ClaimExpr<F> = VirtualPolynomial::LeftInstructionInput.into();
+
+        let rs1_value: ClaimExpr<F> = VirtualPolynomial::Rs1Value.into();
+        let left_is_rs1: ClaimExpr<F> =
+            VirtualPolynomial::InstructionFlags(InstructionFlags::LeftOperandIsRs1Value).into();
+        let unexpanded_pc: ClaimExpr<F> = VirtualPolynomial::UnexpandedPC.into();
+        let left_is_pc: ClaimExpr<F> =
+            VirtualPolynomial::InstructionFlags(InstructionFlags::LeftOperandIsPC).into();
+        let rs2_value: ClaimExpr<F> = VirtualPolynomial::Rs2Value.into();
+        let right_is_rs2: ClaimExpr<F> =
+            VirtualPolynomial::InstructionFlags(InstructionFlags::RightOperandIsRs2Value).into();
+        let imm: ClaimExpr<F> = VirtualPolynomial::Imm.into();
+        let right_is_imm: ClaimExpr<F> =
+            VirtualPolynomial::InstructionFlags(InstructionFlags::RightOperandIsImm).into();
+
+        let left_instruction_input_eval = left_is_rs1 * rs1_value + left_is_pc * unexpanded_pc;
+        let right_instruction_input_eval = right_is_rs2 * rs2_value + right_is_imm * imm;
+
+        let eq_r_stage1 = BatchingPolynomial::Eq(CachedPointRef {
+            opening: OpeningRef::Virtual(VirtualPolynomial::LeftInstructionInput),
+            sumcheck: SumcheckId::SpartanOuter,
+            part: ChallengePart::Cycle,
+            reverse: false,
+        });
+        let eq_r_stage2 = BatchingPolynomial::Eq(CachedPointRef {
+            opening: OpeningRef::Virtual(VirtualPolynomial::LeftInstructionInput),
+            sumcheck: SumcheckId::SpartanProductVirtualization,
+            part: ChallengePart::Cycle,
+            reverse: false,
+        });
+
+        InputOutputClaims {
+            claims: vec![
+                Claim {
+                    input_sumcheck_id: SumcheckId::SpartanOuter,
+                    input_claim_expr: right_instruction_input.clone(),
+                    batching_poly: eq_r_stage1,
+                    expected_output_claim_expr: right_instruction_input_eval.clone(),
+                },
+                Claim {
+                    input_sumcheck_id: SumcheckId::SpartanOuter,
+                    input_claim_expr: left_instruction_input.clone(),
+                    batching_poly: eq_r_stage1,
+                    expected_output_claim_expr: left_instruction_input_eval.clone(),
+                },
+                Claim {
+                    input_sumcheck_id: SumcheckId::SpartanProductVirtualization,
+                    input_claim_expr: right_instruction_input,
+                    batching_poly: eq_r_stage2,
+                    expected_output_claim_expr: right_instruction_input_eval,
+                },
+                Claim {
+                    input_sumcheck_id: SumcheckId::SpartanProductVirtualization,
+                    input_claim_expr: left_instruction_input,
+                    batching_poly: eq_r_stage2,
+                    expected_output_claim_expr: left_instruction_input_eval,
+                },
+            ],
+            output_sumcheck_id: SumcheckId::InstructionInputVirtualization,
+        }
     }
 }

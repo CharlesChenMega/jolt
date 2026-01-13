@@ -2,6 +2,7 @@ use common::jolt_device::MemoryLayout;
 use num::Integer;
 use num_traits::Zero;
 
+use crate::poly::eq_poly::EqPolynomial;
 use crate::poly::multilinear_polynomial::PolynomialEvaluation;
 use crate::poly::opening_proof::OpeningAccumulator;
 use crate::poly::split_eq_poly::GruenSplitEqPolynomial;
@@ -11,6 +12,10 @@ use crate::subprotocols::read_write_matrix::{
     AddressMajorMatrixEntry, RamAddressMajorEntry, RamCycleMajorEntry, ReadWriteMatrixAddressMajor,
     ReadWriteMatrixCycleMajor,
 };
+use crate::subprotocols::sumcheck_claim::{
+    BatchingPolynomial, CachedPointRef, ChallengePart, Claim, ClaimExpr, InputOutputClaims,
+    OpeningRef, SumcheckFrontend,
+};
 use crate::subprotocols::sumcheck_prover::SumcheckInstanceProver;
 use crate::subprotocols::sumcheck_verifier::{SumcheckInstanceParams, SumcheckInstanceVerifier};
 use crate::zkvm::bytecode::BytecodePreprocessing;
@@ -18,7 +23,6 @@ use crate::zkvm::config::{OneHotParams, ReadWriteConfig};
 use crate::{
     field::JoltField,
     poly::{
-        eq_poly::EqPolynomial,
         multilinear_polynomial::{BindingOrder, MultilinearPolynomial, PolynomialBinding},
         opening_proof::{
             OpeningPoint, ProverOpeningAccumulator, SumcheckId, VerifierOpeningAccumulator,
@@ -650,6 +654,23 @@ impl<F: JoltField> RamReadWriteCheckingVerifier<F> {
 impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
     for RamReadWriteCheckingVerifier<F>
 {
+    fn input_claim(&self, accumulator: &VerifierOpeningAccumulator<F>) -> F {
+        let claims = Self::input_output_claims();
+        let gamma_pows: Vec<F> =
+            std::iter::successors(Some(F::one()), |prev| Some(*prev * self.params.gamma))
+                .take(claims.claims.len())
+                .collect();
+        let result = Self::input_output_claims().input_claim(&gamma_pows, accumulator);
+
+        #[cfg(test)]
+        {
+            let reference_result = self.params.input_claim(accumulator);
+            assert_eq!(result, reference_result);
+        }
+
+        result
+    }
+
     fn get_params(&self) -> &dyn SumcheckInstanceParams<F> {
         &self.params
     }
@@ -662,22 +683,41 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
         let r = self.params.normalize_opening_point(sumcheck_challenges);
         let (_, r_cycle) = r.split_at(self.params.K.log_2());
 
-        let eq_eval_cycle = EqPolynomial::mle_endian(&self.params.r_cycle, &r_cycle);
+        let claims = Self::input_output_claims();
+        let gamma_pows: Vec<F> =
+            std::iter::successors(Some(F::one()), |prev| Some(*prev * self.params.gamma))
+                .take(claims.claims.len())
+                .collect();
+        let result = claims.expected_output_claim(&r_cycle, &gamma_pows, accumulator);
 
-        let (_, ra_claim) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::RamRa,
-            SumcheckId::RamReadWriteChecking,
-        );
-        let (_, val_claim) = accumulator.get_virtual_polynomial_opening(
-            VirtualPolynomial::RamVal,
-            SumcheckId::RamReadWriteChecking,
-        );
-        let (_, inc_claim) = accumulator.get_committed_polynomial_opening(
-            CommittedPolynomial::RamInc,
-            SumcheckId::RamReadWriteChecking,
-        );
+        #[cfg(test)]
+        {
+            let (r_cycle_stage_1, _) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::RamReadValue,
+                SumcheckId::SpartanOuter,
+            );
+            let eq_eval_cycle = EqPolynomial::mle_endian(&r_cycle_stage_1, &r_cycle);
 
-        eq_eval_cycle * ra_claim * (val_claim + self.params.gamma * (val_claim + inc_claim))
+            let (_, ra_claim) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::RamRa,
+                SumcheckId::RamReadWriteChecking,
+            );
+            let (_, val_claim) = accumulator.get_virtual_polynomial_opening(
+                VirtualPolynomial::RamVal,
+                SumcheckId::RamReadWriteChecking,
+            );
+            let (_, inc_claim) = accumulator.get_committed_polynomial_opening(
+                CommittedPolynomial::RamInc,
+                SumcheckId::RamReadWriteChecking,
+            );
+            let reference_result = eq_eval_cycle
+                * ra_claim
+                * (val_claim + self.params.gamma * (val_claim + inc_claim));
+
+            assert_eq!(result, reference_result);
+        }
+
+        result
     }
 
     fn cache_openings(
@@ -707,5 +747,41 @@ impl<F: JoltField, T: Transcript> SumcheckInstanceVerifier<F, T>
             SumcheckId::RamReadWriteChecking,
             r_cycle.r,
         );
+    }
+}
+
+impl<F: JoltField> SumcheckFrontend<F> for RamReadWriteCheckingVerifier<F> {
+    fn input_output_claims() -> InputOutputClaims<F> {
+        let ram_read_value = VirtualPolynomial::RamReadValue.into();
+        let ram_write_value = VirtualPolynomial::RamWriteValue.into();
+
+        let ram_ra: ClaimExpr<F> = VirtualPolynomial::RamRa.into();
+        let ram_val: ClaimExpr<F> = VirtualPolynomial::RamVal.into();
+        let ram_inc: ClaimExpr<F> = CommittedPolynomial::RamInc.into();
+
+        let eq_cycle_stage1 = BatchingPolynomial::Eq(CachedPointRef {
+            opening: OpeningRef::Virtual(VirtualPolynomial::RamReadValue),
+            sumcheck: SumcheckId::SpartanOuter,
+            part: ChallengePart::Cycle,
+            reverse: false,
+        });
+
+        InputOutputClaims {
+            claims: vec![
+                Claim {
+                    input_sumcheck_id: SumcheckId::SpartanOuter,
+                    input_claim_expr: ram_read_value,
+                    batching_poly: eq_cycle_stage1,
+                    expected_output_claim_expr: ram_ra.clone() * ram_val.clone(),
+                },
+                Claim {
+                    input_sumcheck_id: SumcheckId::SpartanOuter,
+                    input_claim_expr: ram_write_value,
+                    batching_poly: eq_cycle_stage1,
+                    expected_output_claim_expr: ram_ra * (ram_val + ram_inc),
+                },
+            ],
+            output_sumcheck_id: SumcheckId::RamReadWriteChecking,
+        }
     }
 }
