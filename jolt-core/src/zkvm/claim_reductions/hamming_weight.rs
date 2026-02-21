@@ -147,18 +147,63 @@ impl<F: JoltField> HammingWeightClaimReductionParams<F> {
     /// - HammingWeight claims (from HammingBooleanity virtual polynomial)
     /// - Booleanity claims (r_addr shared across all families from Booleanity sumcheck)
     /// - Virtualization claims (r_addr different per ra_i)
+
+    /// Create params by fetching claims from Stage 6 and sampling batching challenge.
+    ///
+    /// # 目的 / Purpose
+    /// 构造融合 Sumcheck 所需的参数。该 Sumcheck 旨在同时证明关于 $N$ 个多项式 $ra_i$ 的三组 Claim（共 $3N$ 个）：
+    ///
+    /// 1. **Hamming Weight (HW)**: 证明 $ra_i$ 在所有地址上的总和等于预期值 $H_i$。
+    ///    $$ \sum_{k \in \{0,1\}^{log\_k\_chunk}} G_i(k) = H_i $$
+    ///    - 对于指令/字节码，$H_i = 1$ (One-Hot)。
+    ///    - 对于 RAM，$H_i$ 是动态计算的汉明重量因子。
+    ///
+    /// 2. **Booleanity (Bool)**: 证明 $ra_i$ 在布尔性检查点的求值正确。
+    ///    这实际上是将 $\text{claim\_bool}_i$ 归约到 $G_i$ 上：
+    ///    $$ \sum_{k} eq(r_{\text{addr,bool}}, k) \cdot G_i(k) = \text{claim\_bool}_i $$
+    ///
+    /// 3. **Virtualization (Virt)**: 证明 $ra_i$ 在虚拟化检查点的求值正确。
+    ///    $$ \sum_{k} eq(r_{\text{addr,virt}, i}, k) \cdot G_i(k) = \text{claim\_virt}_i $$
+    ///
+    /// # 融合算法 / Fused Algorithm
+    /// 通过引入随机挑战值 $\gamma$，我们将这 $3N$ 个等式线性组合成一个单一的 Sumcheck 实例：
+    ///
+    /// $$
+    /// \sum_{k} \sum_{i=0}^{N-1} G_i(k) \cdot \left[
+    ///     \gamma^{3i} \cdot 1 +
+    ///     \gamma^{3i+1} \cdot eq(r_{\text{addr,bool}}, k) +
+    ///     \gamma^{3i+2} \cdot eq(r_{\text{addr,virt}, i}, k)
+    /// \right]
+    /// = \sum_{i=0}^{N-1} \left[
+    ///     \gamma^{3i} H_i +
+    ///     \gamma^{3i+1} \cdot \text{claim\_bool}_i +
+    ///     \gamma^{3i+2} \cdot \text{claim\_virt}_i
+    /// \right]
+    /// $$
+    ///
+    /// 其中：
+    /// - $G_i(k)$ 是 $ra_i$ 在 Cycle 维度上被折叠后的多项式: $G_i(k) = \sum_j eq(r_{cycle}, j) \cdot ra_i(k, j)$。
+    ///
     pub fn new(
         one_hot_params: &OneHotParams,
         accumulator: &dyn OpeningAccumulator<F>,
         transcript: &mut impl Transcript,
     ) -> Self {
+        // 获取指令、字节码和 RAM 多项式的数量
         let instruction_d = one_hot_params.instruction_d;
         let bytecode_d = one_hot_params.bytecode_d;
         let ram_d = one_hot_params.ram_d;
+
+        // N 是所有需要被归约的 Read Access (RA) 多项式的总数
         let N = instruction_d + bytecode_d + ram_d;
+        // log_k_chunk 是地址空间的维度大小（决定了多项式在地址维度的变量个数）
         let log_k_chunk = one_hot_params.log_k_chunk;
 
-        // Build polynomial types list
+        // ------------------------------------------------------------------------
+        // 步骤 1: 构建多项式类型列表
+        // 按照固定的顺序收集所有的多项式标识：先指令，再字节码，最后 RAM。
+        // 这保证了 Prover 和 Verifier 在应用随机数 gamma 时顺序严格一致。
+        // ------------------------------------------------------------------------
         let mut polynomial_types = Vec::with_capacity(N);
         for i in 0..instruction_d {
             polynomial_types.push(CommittedPolynomial::InstructionRa(i));
@@ -170,38 +215,43 @@ impl<F: JoltField> HammingWeightClaimReductionParams<F> {
             polynomial_types.push(CommittedPolynomial::RamRa(i));
         }
 
-        // Sample batching challenge γ and compute powers (3 claims per ra_i)
+        // ------------------------------------------------------------------------
+        // 步骤 2: 生成随机挑战 γ (Gamma) 及其幂次
+        // 从 Transcript 采样以保证 Fiat-Shamir 安全性。
+        // 因为有 N 个多项式，每个多项式有 3 个需要证明的 Claim (HW, Bool, Virt)，
+        // 所以我们需要 3N 个线性组合系数。
+        // ------------------------------------------------------------------------
         let gamma: F = transcript.challenge_scalar();
         let mut gamma_powers = Vec::with_capacity(3 * N);
         let mut power = F::one();
         for _ in 0..(3 * N) {
-            gamma_powers.push(power);
+            gamma_powers.push(power); // 序列: 1, γ, γ^2, ..., γ^{3N-1}
             power *= gamma;
         }
 
-        // Fetch r_addr_bool and r_cycle from Booleanity opening point.
-        // The claims from Booleanity are at (ρ_addr, ρ_cycle) where both are sumcheck challenges.
-        //
-        // For HammingWeight's G to satisfy: Σ_k G_i(k) * eq(ρ_addr, k) = claims_bool[i] = ra_i(ρ_addr, ρ_cycle)
-        // We need: G_i(k) = Σ_j eq(ρ_cycle, j) * ra_i(k, j)
-        //
-        // The opening point is stored in BE format (after normalize_opening_point reversed it).
+        // ------------------------------------------------------------------------
+        // 步骤 3: 提取时间维度和布尔性检查的随机点
+        // 从 Stage 6 的累加器中拿出 Booleanity Check 用的公共点。
+        // Jolt 将多项式的变量分成了两半：前面是地址变量，后面是时间（Cycle）变量。
+        // unified_bool_point.r 是一个长向量 [r_addr, r_cycle]
+        // ------------------------------------------------------------------------
         let (unified_bool_point, _) = accumulator.get_committed_polynomial_opening(
-            CommittedPolynomial::InstructionRa(0),
+            CommittedPolynomial::InstructionRa(0), // 取第 0 个因为所有的 bool point 都是共享的
             SumcheckId::Booleanity,
         );
-        // Keep both segments in BE: this matches the convention expected by `EqPolynomial::evals`
-        // and `GruenSplitEqPolynomial` when used with `BindingOrder::LowToHigh` (LSB bound first).
+
+        // 将长向量切片，前 log_k_chunk 个变量属于空间地址，剩下的属于时间 Cycle。
         let r_addr_bool = unified_bool_point.r[..log_k_chunk].to_vec();
         let r_cycle: Vec<F::Challenge> = unified_bool_point.r[log_k_chunk..].to_vec();
 
-        // Fetch claims for each ra_i
+        // 初始化四个数组，用于分别存放这 3 类 Claim 的目标值，以及 Virt 特有的地址点。
         let mut r_addr_virt = Vec::with_capacity(N);
         let mut claims_hw = Vec::with_capacity(N);
         let mut claims_bool = Vec::with_capacity(N);
         let mut claims_virt = Vec::with_capacity(N);
 
-        // RAM HammingWeight factor: now in Stage 6, so shares r_cycle_stage6
+        // RAM 的汉明重量不是 1。在 Stage 6 的 RAM 检查中，它被折叠成了一个特定的因子。
+        // 我们需要把它提出来作为 RAM 多项式 HW 检查的预期目标值。
         let ram_hw_factor = accumulator
             .get_virtual_polynomial_opening(
                 VirtualPolynomial::RamHammingWeight,
@@ -209,31 +259,39 @@ impl<F: JoltField> HammingWeightClaimReductionParams<F> {
             )
             .1;
 
+        // ------------------------------------------------------------------------
+        // 步骤 4: 遍历所有多项式，提取它们的 Claims
+        // ------------------------------------------------------------------------
         for poly_type in polynomial_types.iter() {
-            // Get virtualization sumcheck ID and HW claim based on polynomial type
+            // 4a. 确定汉明重量 (HW) 的预期总和：
+            // 指令和字节码要求严格的 One-Hot，所以总和等于 1 (F::one())。
+            // RAM 的总和等于上面获取的 ram_hw_factor。
             let (virt_sumcheck_id, hw_claim) = match poly_type {
                 CommittedPolynomial::InstructionRa(_) => {
                     (SumcheckId::InstructionRaVirtualization, F::one())
                 }
                 CommittedPolynomial::BytecodeRa(_) => (SumcheckId::BytecodeReadRaf, F::one()),
-                // For Ram: H_i = ram_hw_factor (shared across all RAM chunks)
                 CommittedPolynomial::RamRa(_) => (SumcheckId::RamRaVirtualization, ram_hw_factor),
                 _ => unreachable!(),
             };
             claims_hw.push(hw_claim);
 
-            // Booleanity claim (from booleanity sumcheck)
+            // 4b. 提取布尔性检查的目标值 claim_bool_i
+            // 这是 Stage 6 结束时多项式在 r_addr_bool 和 r_cycle 处的求值结果。
             let (_, bool_claim) =
                 accumulator.get_committed_polynomial_opening(*poly_type, SumcheckId::Booleanity);
             claims_bool.push(bool_claim);
 
-            // Virtualization claim (with per-polynomial r_addr)
+            // 4c. 提取虚拟化检查的目标值 claim_virt_i 及其专属地址点
+            // 注意：与 bool 点不同，virt 检查在每个 chunk/多项式上使用的地址点可能都不一样，
+            // 所以我们必须把点 `virt_point.r[..log_k_chunk]` 也存入 `r_addr_virt` 数组中。
             let (virt_point, virt_claim) =
                 accumulator.get_committed_polynomial_opening(*poly_type, virt_sumcheck_id);
             r_addr_virt.push(virt_point.r[..log_k_chunk].to_vec());
             claims_virt.push(virt_claim);
         }
 
+        // 将收集好的所有参数组装成结构体返回，供后续的批量 Sumcheck Prover 使用
         Self {
             gamma_powers,
             r_cycle,
@@ -246,6 +304,7 @@ impl<F: JoltField> HammingWeightClaimReductionParams<F> {
             polynomial_types,
         }
     }
+
 }
 
 impl<F: JoltField> SumcheckInstanceParams<F> for HammingWeightClaimReductionParams<F> {

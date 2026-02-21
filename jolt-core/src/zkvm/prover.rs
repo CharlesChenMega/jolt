@@ -2206,10 +2206,10 @@ JoltCpuProver<'a, F, PCS, ProofTranscript>
         // ========================================================================
         // 目标：证明某些向量（如 CPU 指令解码标志位）是 One-Hot 的（只有一个 1，其余全为 0）。
         // 前提：在 Stage 6 的布尔性（Booleanity）检查中，系统已经证明了向量中的每个元素 $v_i \in \{0, 1\}$。
-        // 当前：既然元素只能是 0 或 1，我们只需证明它们的总和为 1，即 $\sum v_i = 1$。
+        // 当前：既然元素只能是 0 或 1，我们只需证明它们的总和为 1，即 sum v_i = 1。
 
         // 构造归约参数 (Reduction Params)：
-        // 这里将 One-Hot 参数与当前的开口累加器 (opening_accumulator) 结合，
+        // 这里将 One-Hot 参数与当前的open累加器 (opening_accumulator) 结合，
         // 并将相关的随机挑战绑定到转录本 (transcript) 中，采用 Fiat-Shamir 启发式确保非交互性。
         let hw_params = HammingWeightClaimReductionParams::new(
             &self.one_hot_params,
