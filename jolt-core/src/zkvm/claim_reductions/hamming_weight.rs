@@ -189,14 +189,14 @@ impl<F: JoltField> HammingWeightClaimReductionParams<F> {
         accumulator: &dyn OpeningAccumulator<F>,
         transcript: &mut impl Transcript,
     ) -> Self {
-        // 获取指令、字节码和 RAM 多项式的数量
+        // 获取指令、字节码和 RAM 多项式的数量，如32，3，4，总共 N=39 个 ra_i 多项式需要被归约
         let instruction_d = one_hot_params.instruction_d;
         let bytecode_d = one_hot_params.bytecode_d;
         let ram_d = one_hot_params.ram_d;
 
-        // N 是所有需要被归约的 Read Access (RA) 多项式的总数
+        // N 是所有需要被归约的 Read Access (RA) 多项式的总数，如果 instruction_d=32, bytecode_d=3, ram_d=4，则 N=39。
         let N = instruction_d + bytecode_d + ram_d;
-        // log_k_chunk 是地址空间的维度大小（决定了多项式在地址维度的变量个数）
+        // log_k_chunk 是地址空间的维度大小（决定了多项式在地址维度的变量个数），如果 k_chunk=16，则 log_k_chunk=4。
         let log_k_chunk = one_hot_params.log_k_chunk;
 
         // ------------------------------------------------------------------------
@@ -355,58 +355,109 @@ impl<F: JoltField> SumcheckInstanceParams<F> for HammingWeightClaimReductionPara
 pub struct HammingWeightClaimReductionProver<F: JoltField> {
     /// G_i polynomials (pushforward of ra_i over r_cycle)
     /// G_i(k) = Σ_j eq(r_cycle, j) · ra_i(k, j)
+    ///
+    /// # 中文说明
+    /// $N$ 个在时间维度（Cycle）上被折叠/归约后的多项式列表。
+    ///
+    /// 原始的读取访问多项式 $ra_i(addr, cycle)$ 是二维的。在 Stage 6 结束后，Verifier 提供了时间维度的随机点 $r_{cycle}$。
+    /// Prover 必须先计算 $ra_i$ 在 $r_{cycle}$ 上的部分求值，生成只关于地址 $k$ 的新多项式 $G_i(k)$。
+    ///
+    /// 数学公式：
+    /// $$ G_i(k) := \sum_{j \in \{0, 1\}^{log\_M}} eq(r_{cycle}, j) \cdot ra_i(k, j) $$
+    ///
+    /// 这些 $G_i$ 多项式是本次 Sumcheck 协议的主要输入，后续所有的 Claim (HW, Bool, Virt) 都是关于 $G_i$ 的性质证明。
     G: Vec<MultilinearPolynomial<F>>,
+
     /// eq(r_addr_bool, ·) shared across all families (single polynomial)
+    ///
+    /// # 中文说明
+    /// 对应布尔性检查（Booleanity Check）的相等性多项式（Eq Polynomial）。
+    ///
+    /// 在 Booleanity 检查中，所有的内存多项式（指令、字节码、RAM）都共享同一个地址随机挑战点 $r_{addr,bool}$。
+    /// 为了在 Sumcheck 协议中证明 $G_i(r_{addr,bool}) = v$，我们需要将其转化为求和形式：
+    /// $$ \sum_k G_i(k) \cdot eq(r_{addr,bool}, k) $$
+    ///
+    /// 因为地址点是共享的，所以这里只需要存储**一个** $eq$ 多项式即可供所有 $G_i$ 复用，节省了大量内存。
     eq_bool: MultilinearPolynomial<F>,
+
     /// eq(r_addr_virt_i, ·) for each ra polynomial (N total)
+    ///
+    /// # 中文说明
+    /// 对应虚拟化检查（Virtualization Check）的相等性多项式列表。
+    ///
+    /// 与 Booleanity 不同，Virtualization 检查通常涉及具体的内存 Chunk 读取。每个 $ra_i$（对应不同的 Chunk 或段）
+    /// 可能会在不同的虚拟地址 $r_{addr,virt,i}$ 处被查询。
+    ///
+    /// 因此，我们无法像上面那样共享，必须为每一个 $ra_i$ 存储一个对应的 $eq(r_{addr,virt,i}, \cdot)$ 多项式。
+    /// 列表长度为 $N$，与 `G` 的长度一致。
     eq_virt: Vec<MultilinearPolynomial<F>>,
+
     #[allocative(skip)]
     pub params: HammingWeightClaimReductionParams<F>,
 }
-
 impl<F: JoltField> HammingWeightClaimReductionProver<F> {
-    /// Initialize the prover by computing all G_i polynomials.
-    /// Returns (prover, ram_hw_claims) where ram_hw_claims contains the computed H_i for RAM polynomials.
+    /// 初始化证明器，计算所有的 G_i 多项式以及用于点求值的相等性多项式 (eq polynomials)。
+    /// 这里的性能非常关键，因为会涉及到巨大的内存分配和有限域运算。
     #[tracing::instrument(skip_all, name = "HammingWeightClaimReductionProver::initialize")]
     pub fn initialize(
-        params: HammingWeightClaimReductionParams<F>,
-        trace: &[Cycle],
-        preprocessing: &JoltSharedPreprocessing,
+        params: HammingWeightClaimReductionParams<F>, // 包含 gamma 幂次、预期 Claims 和各种随机点
+        trace: &[Cycle],                              // CPU 执行轨迹 (二维：时间 x 空间)
+        preprocessing: &JoltSharedPreprocessing,      // 预处理数据 (如字节码布局)
         one_hot_params: &OneHotParams,
     ) -> Self {
-        // Compute all G_i polynomials via streaming.
-        // `params.r_cycle` is in BIG_ENDIAN (OpeningPoint) convention.
+
+        // ========================================================================
+        // 步骤 1: 计算所有 G_i 多项式 (时间维度的部分求值/折叠)
+        // ========================================================================
+        // 原始的读取访问 (RA) 多项式是二维的：RA(time, space_address)。
+        // 但是在前一个阶段 (Stage 6)，Verifier 已经给出了时间维度的随机挑战点 `r_cycle`。
+        // 这里，`compute_all_G` 函数在底层流式遍历执行轨迹，将二维多项式在时间维度上
+        // 坍缩（折叠）成一维多项式： G_i(space) = RA_i(r_cycle, space)。
+        // 这样，G_i 就变成了一个只与地址空间 (log_k_chunk 个变量) 相关的多线性多项式。
         let G_vecs = compute_all_G::<F>(
             trace,
             &preprocessing.bytecode,
             &preprocessing.memory_layout,
             one_hot_params,
-            &params.r_cycle,
+            &params.r_cycle, // 使用大端序的随机点
         );
+
+        // 将计算出的向量包装成正式的 MultilinearPolynomial 数据结构
         let G: Vec<MultilinearPolynomial<F>> = G_vecs
             .into_iter()
             .map(MultilinearPolynomial::from)
             .collect();
 
-        // Compute single eq_bool table (shared across all families).
+        // ========================================================================
+        // 步骤 2: 计算单一的 eq_bool 查表 (用于布尔性声明的归约)
+        // ========================================================================
+        // 目标：我们需要通过 Sumcheck 证明 G_i(r_addr_bool) = claim_bool。
+        // 根据多线性多项式的性质，点求值可以转化为超立方体上的求和：
+        // G_i(r) = \sum_{x \in {0,1}^v} G_i(x) * eq(r, x)
+        // 因此，Prover 需要在内存中完整地展开 eq(r_addr_bool, x) 这个多项式的所有求值点。
         //
-        // NOTE: `EqPolynomial::evals` uses the convention that `r[0]` corresponds to the MSB,
-        // and `r[n-1]` corresponds to the LSB (matching `BindingOrder::LowToHigh` binding the LSB first).
-        // Since opening points are stored in BIG_ENDIAN order, we can use them directly here.
+        // 注意端序问题：`EqPolynomial::evals` 假设 `r[0]` 是最高有效位 (MSB)，
+        // 这与 Jolt 采用的 `BindingOrder::LowToHigh` 绑定顺序相匹配。
+        // 因为所有的多项式共享同一个布尔性检查点 r_addr_bool，所以我们只需要算一次。
         let eq_bool = MultilinearPolynomial::from(EqPolynomial::evals(&params.r_addr_bool));
 
-        // Compute N eq_virt tables (one per ra polynomial).
-        // Same endianness convention as eq_bool.
+        // ========================================================================
+        // 步骤 3: 计算 N 个 eq_virt 查表 (用于虚拟化声明的归约)
+        // ========================================================================
+        // 与 bool 检查同理，但由于虚拟化检查中，每一个 RA 多项式 (指令、字节码、不同 RAM 块)
+        // 所对应的地址点 `r_addr_virt[i]` 都可能不同。
+        // 因此，我们必须循环 N 次，为每一个 G_i 多项式计算它专属的相等性多项式 eq_virt_i。
         let N = params.polynomial_types.len();
         let eq_virt: Vec<MultilinearPolynomial<F>> = (0..N)
             .map(|i| MultilinearPolynomial::from(EqPolynomial::evals(&params.r_addr_virt[i])))
             .collect();
 
+        // 组装所有生成的大型多项式数据并返回，供后续的 prove 循环 (按比特位折叠) 使用。
         Self {
-            G,
-            eq_bool,
-            eq_virt,
-            params,
+            G,        // N 个折叠后的一维数据多项式
+            eq_bool,  // 1 个共享的布尔性相等多项式
+            eq_virt,  // N 个专属的虚拟化相等多项式
+            params,   // 包含 gamma 等标量参数
         }
     }
 }
