@@ -565,7 +565,7 @@ JoltCpuProver<'a, F, PCS, ProofTranscript>
             &mut self.transcript,
         );
 
-        tracing::info!(
+        info!(
                "bytecode size: {}",
                self.preprocessing.shared.bytecode.code_size
            );
@@ -766,8 +766,8 @@ JoltCpuProver<'a, F, PCS, ProofTranscript>
             .zip(row_commitments.iter_mut())
             .enumerate();
 
-        tracing::info!("=== 开始 witness 多项式生成与 Commit (单线程调试模式) ===");
-        tracing::info!("Trace 长度 T: {}, Dory 行宽: {}, 总行数: {}", T, row_len, num_rows);
+        info!("=== 开始 witness 多项式生成与 Commit (单线程调试模式) ===");
+        info!("Trace 长度 T: {}, Dory 行宽: {}, 总行数: {}", T, row_len, num_rows);
 
         // 3. 外层循环：遍历每一“行”（Trace 的一个 Chunk，每个chunk有很多个trace）
         for (_row_idx, (chunk, row_tier1_commitments)) in zipped_iter {
@@ -2097,7 +2097,7 @@ JoltCpuProver<'a, F, PCS, ProofTranscript>
             AdviceClaimReductionPhase1Prover::initialize(params, poly)
         });
 
-        // (省略了 Debug 用于打印内存使用的代码块 ...)
+
         #[cfg(feature = "allocative")]
         {
             print_data_structure_heap_usage("BytecodeReadRafSumcheckProver", &bytecode_read_raf);
@@ -2168,6 +2168,9 @@ JoltCpuProver<'a, F, PCS, ProofTranscript>
 
         sumcheck_proof
     }
+
+
+
 
     /// Stage 7: HammingWeight + ClaimReduction sumcheck (only log_k_chunk rounds).
     #[tracing::instrument(skip_all)]
