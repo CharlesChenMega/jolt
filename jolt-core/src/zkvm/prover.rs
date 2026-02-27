@@ -2360,6 +2360,7 @@ JoltCpuProver<'a, F, PCS, ProofTranscript>
             DoryContext::Main,
         );
 
+
         // 1. 获取统一的 Opening Point (验证点)。
         // 这个点来自 Stage 7 (HammingWeightClaimReduction)。
         // 它通常是一个拼接点：(r_address || r_cycle)。
